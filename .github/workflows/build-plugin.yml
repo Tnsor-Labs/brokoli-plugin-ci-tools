@@ -192,20 +192,37 @@ jobs:
           fail_on_unmatched_files: false
 
       - name: Commit the updated catalog index
+        env:
+          ARCHIVE_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg
+          DESCRIPTION: ${{ inputs.description }}
         run: |
           set -euo pipefail
-          cp dist/index.json index.json
-          # Stage first, then test the staged diff: a brand-new index.json (the
-          # first plugin ever published) is untracked, and `git diff` ignores
-          # untracked files, so the pre-stage check reported "unchanged" and
-          # skipped the first publish.
-          git add index.json
-          if git diff --cached --quiet -- index.json; then
-            echo "index.json unchanged"; exit 0
-          fi
+          sha="$(cut -d' ' -f1 "dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sha256")"
           git config user.name "brokoli-catalog[bot]"
           git config user.email "catalog@users.noreply.github.com"
-          git commit -m "catalog: publish ${{ inputs.plugin_name }} ${{ inputs.plugin_version }}"
-          # The dispatch checks out a detached HEAD at the triggering commit, so
-          # push explicitly to the branch the workflow ran on.
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          # Compare-and-swap: re-seed from the latest index on the branch and
+          # upsert this entry before each push, so builds of different plugins
+          # (batched in one run, or racing across runs) never drop each other's
+          # entries. On a rejected push, reset to the new tip and try again.
+          for attempt in 1 2 3 4 5; do
+            git fetch -q origin "$GITHUB_REF_NAME"
+            git show "origin/$GITHUB_REF_NAME:index.json" > index.json 2>/dev/null \
+              || echo '{"version":1,"plugins":[]}' > index.json
+            python3 _tools/scripts/make_index.py \
+              --index index.json \
+              --name "${{ inputs.plugin_name }}" --version "${{ inputs.plugin_version }}" \
+              --description "$DESCRIPTION" --archive-url "$ARCHIVE_URL" --sha256 "$sha"
+            git add index.json
+            if git diff --cached --quiet -- index.json; then
+              echo "index.json already up to date"; exit 0
+            fi
+            git commit -m "catalog: publish ${{ inputs.plugin_name }} ${{ inputs.plugin_version }}"
+            # The build checks out a detached HEAD, so push explicitly to the branch.
+            if git push origin "HEAD:$GITHUB_REF_NAME"; then
+              echo "index updated"; exit 0
+            fi
+            echo "push rejected (attempt $attempt); re-seeding from the new tip"
+            git reset -q --hard "origin/$GITHUB_REF_NAME"
+          done
+          echo "could not update the index after retries" >&2
+          exit 1
