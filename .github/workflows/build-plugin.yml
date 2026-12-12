@@ -14,10 +14,9 @@ name: Build community plugin
 #   4. sign the .bkg with the project cosign key (when configured),
 #   5. publish the .bkg to a GitHub Release and upsert the catalog index.json.
 #
-# This builds ONE payload (one runtime, one platform) per call. An interpreted
-# plugin calls it once (os/arch "any"); a native plugin calls it once per target
-# platform, and the per-platform payloads are merged into a single .bkg by the
-# catalog's own aggregation step (see README).
+# An interpreted plugin produces one os/arch "any" payload. A native plugin
+# compiles one payload per target platform (platforms_json) and this packages
+# them all into a single multi-platform .bkg; install picks the host's payload.
 
 on:
   workflow_call:
@@ -26,14 +25,13 @@ on:
       plugin_version:  { required: true,  type: string }
       description:     { required: false, type: string, default: "" }
       runtime:         { required: true,  type: string }           # python | node | jvm | native
-      os:              { required: false, type: string, default: "any" }   # GOOS or "any"
-      arch:            { required: false, type: string, default: "any" }   # GOARCH or "any"
       source_repo:     { required: true,  type: string }           # owner/name
       source_commit:   { required: true,  type: string }           # full 40-char SHA
       source_subdir:   { required: false, type: string, default: "." }
       entrypoint:      { required: true,  type: string }           # relative to the payload root
       requires_json:   { required: false, type: string, default: "{}" }  # e.g. {"python":">=3.9"}
       build_command:   { required: false, type: string, default: "" }    # compiled plugins; writes into $PAYLOAD_DIR
+      platforms_json:  { required: false, type: string, default: "[]" }  # native: [{"os":"linux","arch":"amd64"},...]
       brokoli_version: { required: true,  type: string }           # the brokoli release providing plugins package/spec
       tools_ref:       { required: false, type: string, default: "main" }  # pin of this ci-tools repo
       runner:          { required: false, type: string, default: "ubuntu-latest" }
@@ -97,47 +95,67 @@ jobs:
       - run: go install github.com/Tnsor-Labs/brokoli@${{ inputs.brokoli_version }}
       - run: echo "BROKOLI=$(go env GOPATH)/bin/brokoli" >> "$GITHUB_ENV"
 
-      - name: Build the payload
+      - name: Build payload(s)
         env:
-          PAYLOAD_KEY: ${{ inputs.os }}-${{ inputs.arch }}
+          RUNTIME: ${{ inputs.runtime }}
+          SUBDIR: ${{ inputs.source_subdir }}
+          ENTRYPOINT: ${{ inputs.entrypoint }}
+          BUILD_COMMAND: ${{ inputs.build_command }}
+          PLATFORMS_JSON: ${{ inputs.platforms_json }}
         run: |
           set -euo pipefail
-          PAYLOAD_DIR="$GITHUB_WORKSPACE/_staging/payloads/$PAYLOAD_KEY"
-          mkdir -p "$PAYLOAD_DIR"
-          echo "PAYLOAD_PATH=payloads/$PAYLOAD_KEY" >> "$GITHUB_ENV"
-          src="_src/${{ inputs.source_subdir }}"
-          if [ -n "${{ inputs.build_command }}" ]; then
-            # Compiled plugins run their own build, writing into $PAYLOAD_DIR.
-            ( cd "$src" && PAYLOAD_DIR="$PAYLOAD_DIR" bash -c '${{ inputs.build_command }}' )
+          src="_src/$SUBDIR"
+          staging="$GITHUB_WORKSPACE/_staging"
+          if [ "$RUNTIME" = "native" ]; then
+            # A native plugin compiles one payload per target platform. The
+            # build command writes each platform's binary into $PAYLOAD_DIR,
+            # with GOOS/GOARCH (and TARGET_OS/TARGET_ARCH) set for the target.
+            if [ -z "$BUILD_COMMAND" ]; then echo "native plugin needs a build.command" >&2; exit 2; fi
+            host="$(go env GOOS)-$(go env GOARCH)"
+            while read -r gos garch; do
+              [ -n "$gos" ] || continue
+              pdir="$staging/payloads/$gos-$garch"; mkdir -p "$pdir"
+              echo "::group::build $gos/$garch"
+              ( cd "$src" && GOOS="$gos" GOARCH="$garch" TARGET_OS="$gos" TARGET_ARCH="$garch" \
+                  PAYLOAD_DIR="$pdir" bash -c "$BUILD_COMMAND" )
+              echo "::endgroup::"
+              if [ ! -e "$pdir/$ENTRYPOINT" ]; then
+                echo "build.command did not produce '$ENTRYPOINT' for $gos/$garch" >&2; exit 2
+              fi
+            done < <(printf '%s' "$PLATFORMS_JSON" | python3 -c 'import json,sys;[print(p["os"],p["arch"]) for p in json.load(sys.stdin)]')
+            # Node types are derived by running the plugin's spec on the runner,
+            # so one target must match the runner platform.
+            if [ ! -e "$staging/payloads/$host/$ENTRYPOINT" ]; then
+              echo "native plugin must target the runner platform ($host) so node types can be derived from its spec" >&2
+              exit 2
+            fi
+            echo "SPEC_PAYLOAD_PATH=payloads/$host" >> "$GITHUB_ENV"
           else
-            # Interpreted plugins ship their source as the payload. Exclude the
-            # checkout's .git directory (it is only present when subdir is the
-            # repo root) so the package carries the plugin, not git internals.
-            cp -r "$src"/. "$PAYLOAD_DIR"/
-            rm -rf "$PAYLOAD_DIR/.git"
+            pdir="$staging/payloads/any-any"; mkdir -p "$pdir"
+            if [ -n "$BUILD_COMMAND" ]; then
+              # An interpreted plugin may still run a build (e.g. vendoring).
+              ( cd "$src" && PAYLOAD_DIR="$pdir" bash -c "$BUILD_COMMAND" )
+            else
+              # Otherwise ship the source as the payload, minus the checkout's
+              # .git directory, so the package carries the plugin not git internals.
+              cp -r "$src"/. "$pdir"/
+              rm -rf "$pdir/.git"
+            fi
+            echo "SPEC_PAYLOAD_PATH=payloads/any-any" >> "$GITHUB_ENV"
           fi
 
-      - name: Build requires + payloads JSON
+      - name: Compose payloads JSON
+        env:
+          RUNTIME: ${{ inputs.runtime }}
+          ENTRYPOINT: ${{ inputs.entrypoint }}
+          REQ: ${{ inputs.requires_json }}
+          PLATFORMS_JSON: ${{ inputs.platforms_json }}
         run: |
           set -euo pipefail
-          python3 - "$PAYLOAD_PATH" <<'PY' >> "$GITHUB_ENV"
-          import json, sys, os
-          path = sys.argv[1]
-          requires = json.loads(os.environ.get("REQ", "{}"))
-          payload = {
-              "runtime": os.environ["RT"], "os": os.environ["OSV"], "arch": os.environ["ARCHV"],
-              "path": path, "entrypoint": os.environ["EP"],
-          }
-          if requires:
-              payload["requires"] = requires
-          print("PAYLOADS_JSON=" + json.dumps([payload]))
-          PY
-        env:
-          REQ: ${{ inputs.requires_json }}
-          RT: ${{ inputs.runtime }}
-          OSV: ${{ inputs.os }}
-          ARCHV: ${{ inputs.arch }}
-          EP: ${{ inputs.entrypoint }}
+          pj="$(python3 _tools/scripts/make_payloads.py \
+            --runtime "$RUNTIME" --entrypoint "$ENTRYPOINT" \
+            --requires "$REQ" --platforms "$PLATFORMS_JSON")"
+          echo "PAYLOADS_JSON=$pj" >> "$GITHUB_ENV"
 
       - name: Package and index
         run: |
@@ -159,7 +177,7 @@ jobs:
             --payloads-json "$PAYLOADS_JSON" \
             --spec-runtime "${{ inputs.runtime }}" \
             --spec-entrypoint "${{ inputs.entrypoint }}" \
-            --spec-payload-path "$PAYLOAD_PATH" \
+            --spec-payload-path "$SPEC_PAYLOAD_PATH" \
             "${REQ_ARGS[@]}" \
             --out-dir dist \
             --archive-url "https://github.com/${{ github.repository }}/releases/download/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg"
