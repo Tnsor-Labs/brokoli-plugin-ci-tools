@@ -35,9 +35,15 @@ on:
       brokoli_version: { required: true,  type: string }           # the brokoli release providing plugins package/spec
       tools_ref:       { required: false, type: string, default: "main" }  # pin of this ci-tools repo
       runner:          { required: false, type: string, default: "ubuntu-latest" }
+      # Where the cosign signing key lives in Infisical (non-secret coordinates).
+      # Signing is skipped unless the infisical_client_id secret is also provided.
+      infisical_project_id:  { required: false, type: string, default: "" }
+      infisical_env:         { required: false, type: string, default: "prod" }
+      infisical_secret_path: { required: false, type: string, default: "/plugin-signing" }
     secrets:
-      cosign_key:      { required: false }
-      cosign_password: { required: false }
+      # Machine-identity (Universal Auth) credentials to read the signing key.
+      infisical_client_id:     { required: false }
+      infisical_client_secret: { required: false }
 
 permissions:
   contents: write   # create the release and commit the updated index.json
@@ -46,9 +52,9 @@ jobs:
   build:
     runs-on: ${{ inputs.runner }}
     # Secrets cannot be referenced directly in a step `if:`, so surface
-    # "is a signing key configured" as a job-level env value to gate on.
+    # "are signing credentials configured" as a job-level env value to gate on.
     env:
-      HAS_COSIGN: ${{ secrets.cosign_key != '' }}
+      HAS_SIGNING: ${{ secrets.infisical_client_id != '' }}
     steps:
       - name: Check out the catalog (holds index.json)
         uses: actions/checkout@v5
@@ -184,19 +190,41 @@ jobs:
         env:
           REQ: ${{ inputs.requires_json }}
 
-      - name: Sign the package
-        if: ${{ env.HAS_COSIGN == 'true' }}
+      # Fetch the cosign signing key from Infisical with a machine identity.
+      # The key is stored base64-encoded (COSIGN_KEY_B64) so a multiline PEM
+      # survives the env export; COSIGN_PASSWORD decrypts it. Both are exported
+      # as environment variables for the signing step.
+      - name: Fetch signing key from Infisical
+        if: ${{ env.HAS_SIGNING == 'true' }}
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: "universal"
+          client-id: ${{ secrets.infisical_client_id }}
+          client-secret: ${{ secrets.infisical_client_secret }}
+          project-id: ${{ inputs.infisical_project_id }}
+          env-slug: ${{ inputs.infisical_env }}
+          secret-path: ${{ inputs.infisical_secret_path }}
+          export-type: "env"
+
+      - name: Install cosign
+        if: ${{ env.HAS_SIGNING == 'true' }}
         uses: sigstore/cosign-installer@v3
-      - name: cosign sign-blob
-        if: ${{ env.HAS_COSIGN == 'true' }}
-        env:
-          COSIGN_KEY: ${{ secrets.cosign_key }}
-          COSIGN_PASSWORD: ${{ secrets.cosign_password }}
+
+      - name: Sign the package
+        if: ${{ env.HAS_SIGNING == 'true' }}
         run: |
           set -euo pipefail
+          if [ -z "${COSIGN_KEY_B64:-}" ]; then
+            echo "COSIGN_KEY_B64 not found at ${{ inputs.infisical_env }}:${{ inputs.infisical_secret_path }}" >&2
+            exit 1
+          fi
+          keyfile="$(mktemp)"
+          printf '%s' "$COSIGN_KEY_B64" | base64 -d > "$keyfile"
           bkg="dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg"
-          cosign sign-blob --yes --key env://COSIGN_KEY \
-            --output-signature "$bkg.sig" --output-certificate "$bkg.pem" "$bkg"
+          # COSIGN_PASSWORD is read from the environment (exported by Infisical).
+          cosign sign-blob --yes --key "$keyfile" --output-signature "$bkg.sig" "$bkg"
+          rm -f "$keyfile"
+          echo "signed $bkg -> $bkg.sig"
 
       - name: Publish the package to a Release
         uses: softprops/action-gh-release@v2
@@ -206,7 +234,6 @@ jobs:
             dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg
             dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sha256
             dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sig
-            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.pem
           fail_on_unmatched_files: false
 
       - name: Commit the updated catalog index
