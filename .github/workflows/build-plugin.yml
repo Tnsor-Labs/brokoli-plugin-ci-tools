@@ -1,0 +1,198 @@
+name: Build community plugin
+
+# Reusable workflow (ADR-016): turn a catalog descriptor into a distributable
+# .bkg built from pinned source, so authors submit source and never hand-build
+# or hold a signing key. The calling repository (the catalog) passes the
+# descriptor fields and holds the catalog index.json.
+#
+# What it does, per the pinned descriptor:
+#   1. check out the author's source at the pinned commit,
+#   2. build the payload (a build command for compiled plugins; a copy of the
+#      source for interpreted ones),
+#   3. derive node types from the plugin's own spec and package a .bkg,
+#      self-verifying tree hash + spec agreement (brokoli plugins spec/package),
+#   4. sign the .bkg with the project cosign key (when configured),
+#   5. publish the .bkg to a GitHub Release and upsert the catalog index.json.
+#
+# This builds ONE payload (one runtime, one platform) per call. An interpreted
+# plugin calls it once (os/arch "any"); a native plugin calls it once per target
+# platform, and the per-platform payloads are merged into a single .bkg by the
+# catalog's own aggregation step (see README).
+
+on:
+  workflow_call:
+    inputs:
+      plugin_name:     { required: true,  type: string }
+      plugin_version:  { required: true,  type: string }
+      description:     { required: false, type: string, default: "" }
+      runtime:         { required: true,  type: string }           # python | node | jvm | native
+      os:              { required: false, type: string, default: "any" }   # GOOS or "any"
+      arch:            { required: false, type: string, default: "any" }   # GOARCH or "any"
+      source_repo:     { required: true,  type: string }           # owner/name
+      source_commit:   { required: true,  type: string }           # full 40-char SHA
+      source_subdir:   { required: false, type: string, default: "." }
+      entrypoint:      { required: true,  type: string }           # relative to the payload root
+      requires_json:   { required: false, type: string, default: "{}" }  # e.g. {"python":">=3.9"}
+      build_command:   { required: false, type: string, default: "" }    # compiled plugins; writes into $PAYLOAD_DIR
+      brokoli_version: { required: true,  type: string }           # the brokoli release providing plugins package/spec
+      tools_ref:       { required: false, type: string, default: "main" }  # pin of this ci-tools repo
+      runner:          { required: false, type: string, default: "ubuntu-latest" }
+    secrets:
+      cosign_key:      { required: false }
+      cosign_password: { required: false }
+
+permissions:
+  contents: write   # create the release and commit the updated index.json
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Check out the catalog (holds index.json)
+        uses: actions/checkout@v5
+
+      - name: Check out the build tools
+        uses: actions/checkout@v5
+        with:
+          repository: Tnsor-Labs/brokoli-plugin-ci-tools
+          ref: ${{ inputs.tools_ref }}
+          path: _tools
+
+      - name: Check out the plugin source at the pinned commit
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_commit }}
+          path: _src
+          persist-credentials: false
+
+      - name: Set up Python
+        if: inputs.runtime == 'python'
+        uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+
+      - name: Set up Node
+        if: inputs.runtime == 'node'
+        uses: actions/setup-node@v4
+        with: { node-version: "20" }
+
+      - name: Set up Java
+        if: inputs.runtime == 'jvm'
+        uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+
+      # Python is needed for the packaging scripts regardless of plugin runtime.
+      - name: Ensure Python for the tools
+        if: inputs.runtime != 'python'
+        uses: actions/setup-python@v6
+        with: { python-version: "3.13" }
+
+      - name: Install the pinned brokoli CLI
+        uses: actions/setup-go@v6
+        with: { go-version: "1.26.12" }
+      - run: go install github.com/Tnsor-Labs/brokoli@${{ inputs.brokoli_version }}
+      - run: echo "BROKOLI=$(go env GOPATH)/bin/brokoli" >> "$GITHUB_ENV"
+
+      - name: Build the payload
+        env:
+          PAYLOAD_KEY: ${{ inputs.os }}-${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          PAYLOAD_DIR="$GITHUB_WORKSPACE/_staging/payloads/$PAYLOAD_KEY"
+          mkdir -p "$PAYLOAD_DIR"
+          echo "PAYLOAD_PATH=payloads/$PAYLOAD_KEY" >> "$GITHUB_ENV"
+          src="_src/${{ inputs.source_subdir }}"
+          if [ -n "${{ inputs.build_command }}" ]; then
+            # Compiled plugins run their own build, writing into $PAYLOAD_DIR.
+            ( cd "$src" && PAYLOAD_DIR="$PAYLOAD_DIR" bash -c '${{ inputs.build_command }}' )
+          else
+            # Interpreted plugins ship their source as the payload.
+            cp -r "$src"/. "$PAYLOAD_DIR"/
+          fi
+
+      - name: Build requires + payloads JSON
+        run: |
+          set -euo pipefail
+          python3 - "$PAYLOAD_PATH" <<'PY' >> "$GITHUB_ENV"
+          import json, sys, os
+          path = sys.argv[1]
+          requires = json.loads(os.environ.get("REQ", "{}"))
+          payload = {
+              "runtime": os.environ["RT"], "os": os.environ["OSV"], "arch": os.environ["ARCHV"],
+              "path": path, "entrypoint": os.environ["EP"],
+          }
+          if requires:
+              payload["requires"] = requires
+          print("PAYLOADS_JSON=" + json.dumps([payload]))
+          PY
+        env:
+          REQ: ${{ inputs.requires_json }}
+          RT: ${{ inputs.runtime }}
+          OSV: ${{ inputs.os }}
+          ARCHV: ${{ inputs.arch }}
+          EP: ${{ inputs.entrypoint }}
+
+      - name: Package and index
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Seed from the catalog's current index so the upsert preserves
+          # every other plugin's entry.
+          [ -f index.json ] && cp index.json dist/index.json || true
+          REQ_ARGS=()
+          while IFS= read -r line; do [ -n "$line" ] && REQ_ARGS+=(--spec-requires "$line"); done < <(
+            python3 -c 'import json,os;[print(f"{k}={v}") for k,v in json.loads(os.environ["REQ"]).items()]'
+          )
+          bash _tools/scripts/package-plugin.sh \
+            --brokoli "$BROKOLI" \
+            --staging-dir "$GITHUB_WORKSPACE/_staging" \
+            --name "${{ inputs.plugin_name }}" \
+            --version "${{ inputs.plugin_version }}" \
+            --description "${{ inputs.description }}" \
+            --payloads-json "$PAYLOADS_JSON" \
+            --spec-runtime "${{ inputs.runtime }}" \
+            --spec-entrypoint "${{ inputs.entrypoint }}" \
+            --spec-payload-path "$PAYLOAD_PATH" \
+            "${REQ_ARGS[@]}" \
+            --out-dir dist \
+            --archive-url "https://github.com/${{ github.repository }}/releases/download/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg"
+        env:
+          REQ: ${{ inputs.requires_json }}
+
+      - name: Sign the package
+        if: ${{ secrets.cosign_key != '' }}
+        uses: sigstore/cosign-installer@v3
+      - name: cosign sign-blob
+        if: ${{ secrets.cosign_key != '' }}
+        env:
+          COSIGN_KEY: ${{ secrets.cosign_key }}
+          COSIGN_PASSWORD: ${{ secrets.cosign_password }}
+        run: |
+          set -euo pipefail
+          bkg="dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg"
+          cosign sign-blob --yes --key env://COSIGN_KEY \
+            --output-signature "$bkg.sig" --output-certificate "$bkg.pem" "$bkg"
+
+      - name: Publish the package to a Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.plugin_name }}-${{ inputs.plugin_version }}
+          files: |
+            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg
+            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sha256
+            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sig
+            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.pem
+          fail_on_unmatched_files: false
+
+      - name: Commit the updated catalog index
+        run: |
+          set -euo pipefail
+          cp dist/index.json index.json
+          if git diff --quiet -- index.json; then
+            echo "index.json unchanged"; exit 0
+          fi
+          git config user.name "brokoli-catalog[bot]"
+          git config user.email "catalog@users.noreply.github.com"
+          git add index.json
+          git commit -m "catalog: publish ${{ inputs.plugin_name }} ${{ inputs.plugin_version }}"
+          git push
