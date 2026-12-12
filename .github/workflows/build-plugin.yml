@@ -110,8 +110,11 @@ jobs:
             # Compiled plugins run their own build, writing into $PAYLOAD_DIR.
             ( cd "$src" && PAYLOAD_DIR="$PAYLOAD_DIR" bash -c '${{ inputs.build_command }}' )
           else
-            # Interpreted plugins ship their source as the payload.
+            # Interpreted plugins ship their source as the payload. Exclude the
+            # checkout's .git directory (it is only present when subdir is the
+            # repo root) so the package carries the plugin, not git internals.
             cp -r "$src"/. "$PAYLOAD_DIR"/
+            rm -rf "$PAYLOAD_DIR/.git"
           fi
 
       - name: Build requires + payloads JSON
