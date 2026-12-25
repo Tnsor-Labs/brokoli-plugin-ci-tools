@@ -1,0 +1,64 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with: { persist-credentials: false }
+      - run: shellcheck scripts/*.sh
+      - run: python3 -m unittest discover tests
+
+  # The build of a plugin as the catalog runs it, up to the finished package.
+  python:
+    uses: ./.github/workflows/package-plugin.yml
+    with:
+      plugin_name: test-python
+      plugin_version: 1.0.0
+      description: 'With a second module, "quotes" and $(a command)'
+      runtime: python
+      source_repo: ${{ github.repository }}
+      source_commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      source_subdir: tests/plugins/python
+      entrypoint: main.py
+      requires_json: '{"python":">=3.9"}'
+      brokoli_version: v0.28.0
+      tools_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  shell:
+    uses: ./.github/workflows/package-plugin.yml
+    with:
+      plugin_name: test-shell
+      plugin_version: 1.0.0
+      runtime: native
+      source_repo: ${{ github.repository }}
+      source_commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      source_subdir: tests/plugins/shell
+      entrypoint: plugin.sh
+      build_command: cp plugin.sh "$PAYLOAD_DIR/"
+      platforms_json: '[{"os":"linux","arch":"amd64"},{"os":"darwin","arch":"arm64"}]'
+      brokoli_version: v0.28.0
+      tools_ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  go:
+    uses: ./.github/workflows/package-plugin.yml
+    with:
+      plugin_name: example-hello-native
+      plugin_version: 0.1.0
+      runtime: native
+      source_repo: Tnsor-Labs/brokoli-plugin-hello-native
+      source_commit: d7ef6424de609f96706e239b89c5d101512d9977
+      entrypoint: hello-native
+      build_command: CGO_ENABLED=0 go build -o "$PAYLOAD_DIR/hello-native" .
+      platforms_json: '[{"os":"linux","arch":"amd64"},{"os":"linux","arch":"arm64"},{"os":"darwin","arch":"arm64"}]'
+      brokoli_version: v0.28.0
+      tools_ref: ${{ github.event.pull_request.head.sha || github.sha }}
