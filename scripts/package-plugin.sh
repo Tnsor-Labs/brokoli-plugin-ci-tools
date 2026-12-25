@@ -43,8 +43,12 @@ done
 here="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT_DIR"
 
-# 1. Derive node types from the plugin itself.
-spec_cmd=("$BROKOLI" plugins spec "$STAGING/$SPEC_PAYLOAD_PATH" --runtime "$SPEC_RUNTIME" --entrypoint "$SPEC_ENTRYPOINT")
+# 1. Derive node types from the plugin itself. It runs in a copy, since what it
+# writes next to itself (Python's __pycache__) does not belong in the package.
+spec_dir="$(mktemp -d)"
+trap 'rm -rf "$spec_dir"' EXIT
+cp -r "$STAGING/$SPEC_PAYLOAD_PATH"/. "$spec_dir"/
+spec_cmd=("$BROKOLI" plugins spec "$spec_dir" --runtime "$SPEC_RUNTIME" --entrypoint "$SPEC_ENTRYPOINT")
 for r in ${SPEC_REQUIRES[@]+"${SPEC_REQUIRES[@]}"}; do
   spec_cmd+=(--requires "$r")
 done

@@ -14,13 +14,31 @@ to build and package that source the same way every time:
 - derive the plugin's node types from its own `spec` and package a `.bkg` (core ADR-016:
   manifest plus per-platform/runtime payloads with their tree hashes), self-verifying the
   tree hash and that `spec` agrees with the manifest,
+- build it a second time and compare: both packages must be the same, byte for byte,
 - sign the `.bkg` with the project cosign key (when configured),
 - publish the `.bkg` to a GitHub Release and upsert the catalog's `index.json` (the flat
   catalog `brokoli plugins install <name> --from community` resolves against).
 
 Pinning the build here, rather than in each author's repository, is what makes a
 community plugin reproducible: the same descriptor and commit always produce the same
-package.
+package. A published version never changes. If a build of it comes out different, nothing
+is published, and the descriptor needs a new version.
+
+## What the author's code can reach
+
+The build command and the plugin's `spec` are the author's code, and review does not read
+all of it. They run in a job of their own, on a machine that has a read-only token, no
+secrets and no cache. The job that publishes gets the package as a file. It checks that it
+is the plugin and version the descriptor names, and runs nothing that is in it.
+
+| Workflow | Job | Runs the author's code | Has |
+| --- | --- | --- | --- |
+| `package-plugin.yml` | Package | yes | a token that can read |
+| `build-plugin.yml` | Publish | no | a token that can write to the catalog, the signing key |
+
+Keep that line when you change these files. Two more rules follow from it: inputs reach a
+script as environment variables, never as `${{ }}` inside the script, and actions of others
+are pinned to a commit.
 
 ## Reusable workflow
 
@@ -30,7 +48,7 @@ descriptor to its inputs and calls it:
 ```yaml
 jobs:
   build:
-    uses: Tnsor-Labs/brokoli-plugin-ci-tools/.github/workflows/build-plugin.yml@v1
+    uses: Tnsor-Labs/brokoli-plugin-ci-tools/.github/workflows/build-plugin.yml@<commit>
     with:
       plugin_name:     hello-py
       plugin_version:  0.1.0
@@ -42,15 +60,23 @@ jobs:
       entrypoint:      main.py
       requires_json:   '{"python":">=3.8"}'
       brokoli_version: v0.28.0             # a release carrying `plugins package`/`plugins spec`
+      tools_ref:       <commit>            # the same commit as above
+      infisical_project_id: ${{ vars.INFISICAL_PROJECT_ID }}
     secrets:
-      cosign_key:      ${{ secrets.COSIGN_KEY }}
-      cosign_password: ${{ secrets.COSIGN_PASSWORD }}
+      infisical_client_id:     ${{ secrets.INFISICAL_CLIENT_ID }}
+      infisical_client_secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
 ```
 
-Each call builds one payload (one runtime, one platform). An interpreted plugin calls it
-once with `os`/`arch` left at `any`. A compiled plugin passes `runtime: native`, concrete
-`os`/`arch`, and a `build_command` that writes the built files into `$PAYLOAD_DIR`; it
-calls the workflow once per target platform.
+The calling job needs `permissions: contents: write`.
+
+Each call builds one package. An interpreted plugin has one payload for every platform. A
+compiled plugin, or a shell script, passes `runtime: native`, the `platforms_json` to build
+for and a `build_command`. The command runs once per platform, with `GOOS`, `GOARCH`,
+`TARGET_OS` and `TARGET_ARCH` set, and writes the built files into `$PAYLOAD_DIR`. One of
+the platforms has to be the runner's, `linux`/`amd64`, since the plugin's `spec` runs there.
+
+For two builds to be the same, leave out what changes between them. `SOURCE_DATE_EPOCH` is
+the time of the commit, and Go builds with `-trimpath`.
 
 ### Inputs
 
@@ -59,24 +85,29 @@ calls the workflow once per target platform.
 | `plugin_name`, `plugin_version` | yes | Catalog identity (authoritative). |
 | `description` | no | Shown in the catalog. |
 | `runtime` | yes | `python` \| `node` \| `jvm` \| `native`. |
-| `os`, `arch` | no | GOOS/GOARCH for `native`; `any` for interpreted (default). |
+| `platforms_json` | for `native` | `[{"os":"linux","arch":"amd64"},...]` |
 | `source_repo`, `source_commit` | yes | Author repo and a full 40-char commit SHA. |
 | `source_subdir` | no | Payload root within the source (default `.`). |
 | `entrypoint` | yes | File to run, relative to the payload root. |
 | `requires_json` | no | Runtime constraints, e.g. `{"python":">=3.9"}`. |
-| `build_command` | no | Compiled plugins only; runs in the source dir and writes into `$PAYLOAD_DIR`. |
+| `build_command` | for `native` | Runs in the source dir and writes into `$PAYLOAD_DIR`. |
 | `brokoli_version` | yes | The `brokoli` release that provides `plugins package`/`plugins spec`. |
 | `tools_ref` | no | Pin of this repo's scripts (default `main`). |
 | `runner` | no | Runner label (default `ubuntu-latest`). |
 
-`cosign_key`/`cosign_password` are optional secrets; without them the signing step is
-skipped and the `.bkg` is published unsigned.
+The signing key is read from Infisical with the two `infisical_client_*` secrets. Without
+them the signing step is skipped and the `.bkg` is published unsigned. Once they are set,
+publish the same version again to add the signature.
 
 ## Scripts
 
 The brokoli-specific steps live in `scripts/` so they are identical in CI and runnable
 locally:
 
+- `build-plugin.sh` builds the payload(s) from a checkout and calls `package-plugin.sh`.
+- `check_package.py` checks a package without running it: its name, its version, and that
+  it holds plain files only.
+- `publish-release.sh` and `publish-index.sh` publish it.
 - `package-plugin.sh` — given a staging directory of built payload trees, runs
   `brokoli plugins spec` to derive node types, synthesizes `manifest.json`, builds and
   self-verifies the `.bkg` (`brokoli plugins package --verify`), and upserts the index.
@@ -87,29 +118,21 @@ locally:
 
 ### Build one locally
 
-With a `brokoli` binary that has `plugins package`/`plugins spec`, and the payload staged
-under `<staging>/payloads/<key>`:
+With a `brokoli` binary (v0.28.0 or later), and the source checked out in `./src`:
 
 ```bash
-scripts/package-plugin.sh \
-  --brokoli ./brokoli \
-  --staging-dir ./staging \
-  --name hello-py --version 0.1.0 --description "A hello-world source" \
-  --payloads-json '[{"runtime":"python","os":"any","arch":"any","path":"payloads/py","entrypoint":"main.py","requires":{"python":">=3.8"}}]' \
-  --spec-runtime python --spec-entrypoint main.py --spec-payload-path payloads/py \
-  --spec-requires 'python=>=3.8' \
-  --out-dir ./dist \
-  --archive-url https://github.com/Tnsor-Labs/brokoli-community-plugins/releases/download/hello-py-0.1.0/hello-py-0.1.0.bkg
+BROKOLI=$(command -v brokoli) PLUGIN_NAME=hello-py PLUGIN_VERSION=0.1.0 \
+  DESCRIPTION="A hello-world source" RUNTIME=python ENTRYPOINT=main.py \
+  scripts/build-plugin.sh ./src ./dist
 ```
 
-This produces `dist/hello-py-0.1.0.bkg`, its `.sha256`, and an upserted `dist/index.json`
-— the same artifacts the workflow publishes.
+This writes `dist/hello-py-0.1.0.bkg`. With the values of the descriptor, it is the same
+file that the catalog publishes, so `sha256sum` shows the digest that is in `index.json`.
 
-## Current scope
+### Tests
 
-- Interpreted runtimes (`python`/`node`/`jvm`) build end to end.
-- `native` builds one platform per call via `build_command`; merging several platform
-  payloads into a single multi-payload `.bkg` is the catalog's aggregation step and is
-  being wired next.
-- Signing uses a project-held cosign key supplied as a repository/org secret; provisioning
-  that key is handled separately. Without it, packages publish unsigned.
+```bash
+python3 -m unittest discover tests
+```
+
+CI also packages a Python, a shell and a Go plugin with `package-plugin.yml`.

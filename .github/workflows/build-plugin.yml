@@ -1,22 +1,14 @@
 name: Build community plugin
 
-# Reusable workflow (ADR-016): turn a catalog descriptor into a distributable
-# .bkg built from pinned source, so authors submit source and never hand-build
-# or hold a signing key. The calling repository (the catalog) passes the
-# descriptor fields and holds the catalog index.json.
+# Reusable workflow (ADR-016): turns a catalog descriptor into a published .bkg
+# built from pinned source, so that authors submit source, and never hand-build a
+# package or hold a signing key. The calling repository (the catalog) passes the
+# descriptor's fields and holds the index.json.
 #
-# What it does, per the pinned descriptor:
-#   1. check out the author's source at the pinned commit,
-#   2. build the payload (a build command for compiled plugins; a copy of the
-#      source for interpreted ones),
-#   3. derive node types from the plugin's own spec and package a .bkg,
-#      self-verifying tree hash + spec agreement (brokoli plugins spec/package),
-#   4. sign the .bkg with the project cosign key (when configured),
-#   5. publish the .bkg to a GitHub Release and upsert the catalog index.json.
-#
-# An interpreted plugin produces one os/arch "any" payload. A native plugin
-# compiles one payload per target platform (platforms_json) and this packages
-# them all into a single multi-platform .bkg; install picks the host's payload.
+# Two jobs on two machines:
+#   package  runs the author's code, and has a read-only token and no secrets.
+#   publish  has the token that writes to the catalog and the signing key, and
+#            takes the package as a file. It runs nothing that is in it.
 
 on:
   workflow_call:
@@ -30,7 +22,7 @@ on:
       source_subdir:   { required: false, type: string, default: "." }
       entrypoint:      { required: true,  type: string }           # relative to the payload root
       requires_json:   { required: false, type: string, default: "{}" }  # e.g. {"python":">=3.9"}
-      build_command:   { required: false, type: string, default: "" }    # compiled plugins; writes into $PAYLOAD_DIR
+      build_command:   { required: false, type: string, default: "" }    # writes into $PAYLOAD_DIR
       platforms_json:  { required: false, type: string, default: "[]" }  # native: [{"os":"linux","arch":"amd64"},...]
       brokoli_version: { required: true,  type: string }           # the brokoli release providing plugins package/spec
       tools_ref:       { required: false, type: string, default: "main" }  # pin of this ci-tools repo
@@ -45,158 +37,69 @@ on:
       infisical_client_id:     { required: false }
       infisical_client_secret: { required: false }
 
-permissions:
-  contents: write   # create the release and commit the updated index.json
+permissions: {}
 
 jobs:
-  build:
-    runs-on: ${{ inputs.runner }}
-    # Secrets cannot be referenced directly in a step `if:`, so surface
-    # "are signing credentials configured" as a job-level env value to gate on.
+  package:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package-plugin.yml
+    with:
+      plugin_name: ${{ inputs.plugin_name }}
+      plugin_version: ${{ inputs.plugin_version }}
+      description: ${{ inputs.description }}
+      runtime: ${{ inputs.runtime }}
+      source_repo: ${{ inputs.source_repo }}
+      source_commit: ${{ inputs.source_commit }}
+      source_subdir: ${{ inputs.source_subdir }}
+      entrypoint: ${{ inputs.entrypoint }}
+      requires_json: ${{ inputs.requires_json }}
+      build_command: ${{ inputs.build_command }}
+      platforms_json: ${{ inputs.platforms_json }}
+      brokoli_version: ${{ inputs.brokoli_version }}
+      tools_ref: ${{ inputs.tools_ref }}
+      runner: ${{ inputs.runner }}
+
+  publish:
+    name: Publish
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the release, and the updated index.json
     env:
+      PLUGIN_NAME: ${{ inputs.plugin_name }}
+      PLUGIN_VERSION: ${{ inputs.plugin_version }}
+      DESCRIPTION: ${{ inputs.description }}
+      BKG: dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg
+      # Secrets cannot be referenced in a step `if:`.
       HAS_SIGNING: ${{ secrets.infisical_client_id != '' }}
     steps:
       - name: Check out the catalog (holds index.json)
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Check out the build tools
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           repository: Tnsor-Labs/brokoli-plugin-ci-tools
           ref: ${{ inputs.tools_ref }}
           path: _tools
-
-      - name: Check out the plugin source at the pinned commit
-        uses: actions/checkout@v5
-        with:
-          repository: ${{ inputs.source_repo }}
-          ref: ${{ inputs.source_commit }}
-          path: _src
           persist-credentials: false
 
-      - name: Set up Python
-        if: inputs.runtime == 'python'
-        uses: actions/setup-python@v6
-        with: { python-version: "3.13" }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: package-${{ inputs.plugin_name }}
+          path: dist
 
-      - name: Set up Node
-        if: inputs.runtime == 'node'
-        uses: actions/setup-node@v4
-        with: { node-version: "20" }
-
-      - name: Set up Java
-        if: inputs.runtime == 'jvm'
-        uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: "21" }
-
-      # Python is needed for the packaging scripts regardless of plugin runtime.
-      - name: Ensure Python for the tools
-        if: inputs.runtime != 'python'
-        uses: actions/setup-python@v6
-        with: { python-version: "3.13" }
-
-      - name: Install the pinned brokoli CLI
-        uses: actions/setup-go@v6
-        with: { go-version: "1.26.12" }
-      - run: go install github.com/Tnsor-Labs/brokoli@${{ inputs.brokoli_version }}
-      - run: echo "BROKOLI=$(go env GOPATH)/bin/brokoli" >> "$GITHUB_ENV"
-
-      - name: Build payload(s)
-        env:
-          RUNTIME: ${{ inputs.runtime }}
-          SUBDIR: ${{ inputs.source_subdir }}
-          ENTRYPOINT: ${{ inputs.entrypoint }}
-          BUILD_COMMAND: ${{ inputs.build_command }}
-          PLATFORMS_JSON: ${{ inputs.platforms_json }}
-        run: |
-          set -euo pipefail
-          src="_src/$SUBDIR"
-          staging="$GITHUB_WORKSPACE/_staging"
-          if [ "$RUNTIME" = "native" ]; then
-            # A native plugin compiles one payload per target platform. The
-            # build command writes each platform's binary into $PAYLOAD_DIR,
-            # with GOOS/GOARCH (and TARGET_OS/TARGET_ARCH) set for the target.
-            if [ -z "$BUILD_COMMAND" ]; then echo "native plugin needs a build.command" >&2; exit 2; fi
-            host="$(go env GOOS)-$(go env GOARCH)"
-            while read -r gos garch; do
-              [ -n "$gos" ] || continue
-              pdir="$staging/payloads/$gos-$garch"; mkdir -p "$pdir"
-              echo "::group::build $gos/$garch"
-              ( cd "$src" && GOOS="$gos" GOARCH="$garch" TARGET_OS="$gos" TARGET_ARCH="$garch" \
-                  PAYLOAD_DIR="$pdir" bash -c "$BUILD_COMMAND" )
-              echo "::endgroup::"
-              if [ ! -e "$pdir/$ENTRYPOINT" ]; then
-                echo "build.command did not produce '$ENTRYPOINT' for $gos/$garch" >&2; exit 2
-              fi
-            done < <(printf '%s' "$PLATFORMS_JSON" | python3 -c 'import json,sys;[print(p["os"],p["arch"]) for p in json.load(sys.stdin)]')
-            # Node types are derived by running the plugin's spec on the runner,
-            # so one target must match the runner platform.
-            if [ ! -e "$staging/payloads/$host/$ENTRYPOINT" ]; then
-              echo "native plugin must target the runner platform ($host) so node types can be derived from its spec" >&2
-              exit 2
-            fi
-            echo "SPEC_PAYLOAD_PATH=payloads/$host" >> "$GITHUB_ENV"
-          else
-            pdir="$staging/payloads/any-any"; mkdir -p "$pdir"
-            if [ -n "$BUILD_COMMAND" ]; then
-              # An interpreted plugin may still run a build (e.g. vendoring).
-              ( cd "$src" && PAYLOAD_DIR="$pdir" bash -c "$BUILD_COMMAND" )
-            else
-              # Otherwise ship the source as the payload, minus the checkout's
-              # .git directory, so the package carries the plugin not git internals.
-              cp -r "$src"/. "$pdir"/
-              rm -rf "$pdir/.git"
-            fi
-            echo "SPEC_PAYLOAD_PATH=payloads/any-any" >> "$GITHUB_ENV"
-          fi
-
-      - name: Compose payloads JSON
-        env:
-          RUNTIME: ${{ inputs.runtime }}
-          ENTRYPOINT: ${{ inputs.entrypoint }}
-          REQ: ${{ inputs.requires_json }}
-          PLATFORMS_JSON: ${{ inputs.platforms_json }}
-        run: |
-          set -euo pipefail
-          pj="$(python3 _tools/scripts/make_payloads.py \
-            --runtime "$RUNTIME" --entrypoint "$ENTRYPOINT" \
-            --requires "$REQ" --platforms "$PLATFORMS_JSON")"
-          echo "PAYLOADS_JSON=$pj" >> "$GITHUB_ENV"
-
-      - name: Package and index
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          # Seed from the catalog's current index so the upsert preserves
-          # every other plugin's entry.
-          [ -f index.json ] && cp index.json dist/index.json || true
-          REQ_ARGS=()
-          while IFS= read -r line; do [ -n "$line" ] && REQ_ARGS+=(--spec-requires "$line"); done < <(
-            python3 -c 'import json,os;[print(f"{k}={v}") for k,v in json.loads(os.environ["REQ"]).items()]'
-          )
-          bash _tools/scripts/package-plugin.sh \
-            --brokoli "$BROKOLI" \
-            --staging-dir "$GITHUB_WORKSPACE/_staging" \
-            --name "${{ inputs.plugin_name }}" \
-            --version "${{ inputs.plugin_version }}" \
-            --description "${{ inputs.description }}" \
-            --payloads-json "$PAYLOADS_JSON" \
-            --spec-runtime "${{ inputs.runtime }}" \
-            --spec-entrypoint "${{ inputs.entrypoint }}" \
-            --spec-payload-path "$SPEC_PAYLOAD_PATH" \
-            "${REQ_ARGS[@]}" \
-            --out-dir dist \
-            --archive-url "https://github.com/${{ github.repository }}/releases/download/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg"
-        env:
-          REQ: ${{ inputs.requires_json }}
+      - name: Check that the package is the one the descriptor names
+        run: python3 _tools/scripts/check_package.py "$BKG" --name "$PLUGIN_NAME" --version "$PLUGIN_VERSION"
 
       # Fetch the cosign signing key from Infisical with a machine identity.
       # The key is stored base64-encoded (COSIGN_KEY_B64) so a multiline PEM
       # survives the env export; COSIGN_PASSWORD decrypts it. Both are exported
       # as environment variables for the signing step.
       - name: Fetch signing key from Infisical
-        if: ${{ env.HAS_SIGNING == 'true' }}
-        uses: Infisical/secrets-action@v1.0.18
+        if: env.HAS_SIGNING == 'true'
+        uses: Infisical/secrets-action@d2e351f16c6ca20d17c85e6c992e04bdeb64e87d # v1.0.18
         with:
           method: "universal"
           client-id: ${{ secrets.infisical_client_id }}
@@ -207,67 +110,29 @@ jobs:
           export-type: "env"
 
       - name: Install cosign
-        if: ${{ env.HAS_SIGNING == 'true' }}
-        uses: sigstore/cosign-installer@v3
+        if: env.HAS_SIGNING == 'true'
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
       - name: Sign the package
-        if: ${{ env.HAS_SIGNING == 'true' }}
+        if: env.HAS_SIGNING == 'true'
+        env:
+          KEY_AT: ${{ inputs.infisical_env }}:${{ inputs.infisical_secret_path }}
         run: |
           set -euo pipefail
           if [ -z "${COSIGN_KEY_B64:-}" ]; then
-            echo "COSIGN_KEY_B64 not found at ${{ inputs.infisical_env }}:${{ inputs.infisical_secret_path }}" >&2
+            echo "COSIGN_KEY_B64 not found at $KEY_AT" >&2
             exit 1
           fi
           keyfile="$(mktemp)"
+          trap 'rm -f "$keyfile"' EXIT
           printf '%s' "$COSIGN_KEY_B64" | base64 -d > "$keyfile"
-          bkg="dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg"
           # COSIGN_PASSWORD is read from the environment (exported by Infisical).
-          cosign sign-blob --yes --key "$keyfile" --output-signature "$bkg.sig" "$bkg"
-          rm -f "$keyfile"
-          echo "signed $bkg -> $bkg.sig"
+          cosign sign-blob --yes --key "$keyfile" --output-signature "$BKG.sig" "$BKG"
 
-      - name: Publish the package to a Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.plugin_name }}-${{ inputs.plugin_version }}
-          files: |
-            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg
-            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sha256
-            dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sig
-          fail_on_unmatched_files: false
+      - name: Publish the package to a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash _tools/scripts/publish-release.sh "$BKG"
 
       - name: Commit the updated catalog index
-        env:
-          ARCHIVE_URL: https://github.com/${{ github.repository }}/releases/download/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg
-          DESCRIPTION: ${{ inputs.description }}
-        run: |
-          set -euo pipefail
-          sha="$(cut -d' ' -f1 "dist/${{ inputs.plugin_name }}-${{ inputs.plugin_version }}.bkg.sha256")"
-          git config user.name "brokoli-catalog[bot]"
-          git config user.email "catalog@users.noreply.github.com"
-          # Compare-and-swap: re-seed from the latest index on the branch and
-          # upsert this entry before each push, so builds of different plugins
-          # (batched in one run, or racing across runs) never drop each other's
-          # entries. On a rejected push, reset to the new tip and try again.
-          for attempt in 1 2 3 4 5; do
-            git fetch -q origin "$GITHUB_REF_NAME"
-            git show "origin/$GITHUB_REF_NAME:index.json" > index.json 2>/dev/null \
-              || echo '{"version":1,"plugins":[]}' > index.json
-            python3 _tools/scripts/make_index.py \
-              --index index.json \
-              --name "${{ inputs.plugin_name }}" --version "${{ inputs.plugin_version }}" \
-              --description "$DESCRIPTION" --archive-url "$ARCHIVE_URL" --sha256 "$sha"
-            git add index.json
-            if git diff --cached --quiet -- index.json; then
-              echo "index.json already up to date"; exit 0
-            fi
-            git commit -m "catalog: publish ${{ inputs.plugin_name }} ${{ inputs.plugin_version }}"
-            # The build checks out a detached HEAD, so push explicitly to the branch.
-            if git push origin "HEAD:$GITHUB_REF_NAME"; then
-              echo "index updated"; exit 0
-            fi
-            echo "push rejected (attempt $attempt); re-seeding from the new tip"
-            git reset -q --hard "origin/$GITHUB_REF_NAME"
-          done
-          echo "could not update the index after retries" >&2
-          exit 1
+        run: bash _tools/scripts/publish-index.sh "$BKG"
